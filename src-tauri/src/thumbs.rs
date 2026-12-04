@@ -405,9 +405,13 @@ fn ffmpeg_frame(src: &Path, video: bool) -> Result<DynamicImage, String> {
         std::process::id(),
         FRAME_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    let scale = format!("scale=w={LARGE_MAX}:h={LARGE_MAX}:force_original_aspect_ratio=decrease");
-    let attempts: &[Option<&str>] = if video { &[Some("1"), None] } else { &[None] };
+    // Only ever shrink: min() keeps small sources at their own size.
+    let scale = format!("scale=w='min({LARGE_MAX},iw)':h='min({LARGE_MAX},ih)':force_original_aspect_ratio=decrease");
+    // Videos: try a few points so fade-ins and black leaders don't become the
+    // poster. Seeks past the end yield no frame; the last attempt (no seek) always works.
+    let attempts: &[Option<&str>] = if video { &[Some("1"), Some("4"), Some("12"), None] } else { &[None] };
     let mut last_err = String::from("no frame");
+    let mut dark_fallback: Option<DynamicImage> = None;
     for seek in attempts {
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", "error", "-nostdin", "-y"]);
@@ -419,14 +423,26 @@ fn ffmpeg_frame(src: &Path, video: bool) -> Result<DynamicImage, String> {
             Ok(out) if out.status.success() && tmp.metadata().map(|m| m.len() > 0).unwrap_or(false) => {
                 let img = image::open(&tmp).map_err(|e| e.to_string());
                 let _ = std::fs::remove_file(&tmp);
-                return img;
+                match img {
+                    Ok(img) if video && is_dark(&img) => {
+                        dark_fallback.get_or_insert(img);
+                    }
+                    other => return other,
+                }
             }
             Ok(out) => last_err = String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("").to_string(),
             Err(e) => last_err = e.to_string(),
         }
     }
     let _ = std::fs::remove_file(&tmp);
-    Err(last_err)
+    dark_fallback.ok_or(last_err)
+}
+
+/// Nearly black frame (fade-in, lens cap, black leader)?
+fn is_dark(img: &DynamicImage) -> bool {
+    let small = img.thumbnail(32, 32).to_luma8();
+    let n = small.pixels().len().max(1) as u64;
+    small.pixels().map(|p| p.0[0] as u64).sum::<u64>() / n < 24
 }
 
 static FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -523,6 +539,29 @@ mod tests {
             assert!(tl[0] > 200 && tl[2] < 80, "thumb {id}: top-left should be red, got {tl:?}");
             assert!(br[2] > 200 && br[0] < 80, "thumb {id}: bottom-right should be blue, got {br:?}");
         }
+    }
+
+    #[test]
+    fn video_poster_skips_black_leader() {
+        let Some(ffmpeg) = tools().ffmpeg.as_ref() else {
+            return eprintln!("ffmpeg not installed; skipping");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("fade.mp4");
+        let ok = Command::new(ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("color=c=black:s=320x240:d=3[b];testsrc=s=320x240:d=5[t];[b][t]concat=n=2:v=1")
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&src)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return eprintln!("ffmpeg cannot encode H.264 here; skipping");
+        }
+        assert_eq!(generate(&src, MediaKind::Video, 1, 1, dir.path()), Ok((320, 240)));
+        let poster = image::open(thumb_path(dir.path(), Size::Small, 1)).unwrap();
+        assert!(!is_dark(&poster), "poster came from the black leader");
     }
 
     #[test]
