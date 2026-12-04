@@ -120,3 +120,67 @@ fn scan_update_move_delete_and_import() {
     run_copy_import(&core, &req, &lib);
     assert_eq!(core.import_status.lock().unwrap().copied, 0);
 }
+
+/// 320 KiB file whose first and last 64 KiB (and size) are identical for every
+/// `middle`, so all variants share a quick hash but differ in content.
+fn near_duplicate(path: &Path, middle: u8) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut data = vec![7u8; 64 * 1024];
+    data.extend(std::iter::repeat_n(middle, 192 * 1024));
+    data.extend(std::iter::repeat_n(9u8, 64 * 1024));
+    std::fs::write(path, data).unwrap();
+}
+
+fn id_of(core: &Core, filename: &str) -> i64 {
+    core.db.lock().query_row("SELECT id FROM media WHERE filename = ?", [filename], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn quick_hash_collisions_are_confirmed_by_full_hash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("Pictures");
+    near_duplicate(&lib.join("a.jpg"), 1);
+    near_duplicate(&lib.join("b.jpg"), 2); // same quick hash as a, different content
+    near_duplicate(&lib.join("copy-of-a.jpg"), 1); // true duplicate of a
+
+    let core = core(tmp.path());
+    core.db.lock().execute("INSERT INTO roots(path, added_at) VALUES (?, 0)", [lib.to_str().unwrap()]).unwrap();
+    scan(&core, 1);
+
+    assert_eq!(count(&core, "SELECT count(DISTINCT hash) FROM media"), 1, "fixture must collide on quick hash");
+    assert_eq!(count(&core, "SELECT count(*) FROM media WHERE full_hash IS NOT NULL"), 3);
+    let dup_filter = lumen_lib::db::Filter { duplicates: true, ..Default::default() };
+    let (sql, params) = dup_filter.to_sql();
+    let dup_names: Vec<String> = {
+        let conn = core.db.lock();
+        let mut st = conn.prepare(&format!("SELECT filename FROM media m {sql} ORDER BY filename")).unwrap();
+        st.query_map(rusqlite::params_from_iter(params), |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(dup_names, ["a.jpg", "copy-of-a.jpg"], "b.jpg only shares a quick hash");
+
+    // Import: a new near-duplicate is copied; exact copies (of the library, or of
+    // a file earlier in the same import) are skipped.
+    let card = tmp.path().join("card");
+    near_duplicate(&card.join("1-new.jpg"), 3);
+    near_duplicate(&card.join("2-same-as-new.jpg"), 3);
+    near_duplicate(&card.join("3-same-as-b.jpg"), 2);
+    let req = ImportRequest {
+        sources: vec![card.to_string_lossy().into()],
+        root_id: Some(1),
+        template: "imported".into(),
+        mode: "copy".into(),
+        skip_duplicates: true,
+    };
+    run_copy_import(&core, &req, &lib);
+    let st = core.import_status.lock().unwrap().clone();
+    assert_eq!((st.copied, st.duplicates, st.failed), (1, 2, 0), "{st:?}");
+    wait_until("imported file indexed", || count(&core, "SELECT count(*) FROM media") == 4);
+
+    // Move detection must not adopt a vanished row whose verified content differs.
+    let old_b = id_of(&core, "b.jpg");
+    std::fs::remove_file(lib.join("b.jpg")).unwrap();
+    near_duplicate(&lib.join("c.jpg"), 4);
+    scan(&core, 1);
+    assert_ne!(id_of(&core, "c.jpg"), old_b, "different content is a new file, not a move");
+    assert_eq!(count(&core, &format!("SELECT count(*) FROM media WHERE id = {old_b}")), 0);
+}

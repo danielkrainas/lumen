@@ -270,7 +270,9 @@ fn run_scopes(core: &Core, conn: &Connection, scopes: Vec<Scope>, quiet: bool) -
         core.add_scan_counts(0, 0, removed);
     }
 
-    if changed_total > 0 || removed > 0 {
+    let verified = verify_duplicates(core, conn, quiet)?;
+
+    if changed_total > 0 || removed > 0 || verified > 0 {
         core.emit_library_changed();
         core.thumbs.wake();
     }
@@ -286,6 +288,50 @@ fn run_scopes(core: &Core, conn: &Connection, scopes: Vec<Scope>, quiet: bool) -
         });
     }
     Ok(())
+}
+
+/// Compute full hashes for every file whose quick hash collides with another
+/// file's and that has not been verified yet. Collisions are rare, so this is
+/// usually a single cheap query. Returns how many files were hashed.
+pub fn verify_duplicates(core: &Core, conn: &Connection, quiet: bool) -> rusqlite::Result<u64> {
+    let todo: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT id, path FROM media WHERE full_hash IS NULL AND hash IN
+               (SELECT hash FROM media WHERE hash IS NOT NULL GROUP BY hash HAVING count(*) > 1)
+             ORDER BY size",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    if todo.is_empty() {
+        return Ok(0);
+    }
+    let total = todo.len() as u64;
+    if !quiet {
+        core.set_scan_status(|s| {
+            s.phase = "Checking duplicates".into();
+            s.done = 0;
+            s.total = total;
+        });
+    }
+    let mut done = 0u64;
+    // Small chunks: some of these are multi-gigabyte videos.
+    for chunk in todo.chunks(8) {
+        let hashed: Vec<(i64, String)> = chunk
+            .par_iter()
+            .filter_map(|(id, path)| metadata::full_hash(Path::new(path)).ok().map(|h| (*id, h)))
+            .collect();
+        for (id, h) in &hashed {
+            conn.execute("UPDATE media SET full_hash = ?2 WHERE id = ?1", params![id, h])?;
+        }
+        done += chunk.len() as u64;
+        if !quiet {
+            core.set_scan_status(|s| {
+                s.done = done;
+                s.root = chunk.last().map(|c| c.1.clone()).unwrap_or_default();
+            });
+        }
+    }
+    Ok(total)
 }
 
 fn walk(dir: &Path, recursive: bool, cache_dir: &Path) -> Vec<FileStat> {
@@ -362,7 +408,7 @@ fn write_record(
         conn.execute(
             "UPDATE media SET size=?2, mtime=?3, taken_at=?4, date_source=?5, width=?6, height=?7, orientation=?8,
                  duration=?9, lat=?10, lon=?11, camera_make=?12, camera_model=?13, meta_json=?14, hash=?15,
-                 thumb_state=0, thumb_path=NULL, indexed_at=?16
+                 full_hash=NULL, thumb_state=0, thumb_path=NULL, indexed_at=?16
              WHERE id=?1",
             params![
                 e.id,
@@ -387,12 +433,25 @@ fn write_record(
     }
 
     // Move detection: same content already indexed at a path that no longer exists.
+    // The old file is gone, so a full-hash check is only possible when one was stored.
     if let Some(h) = hash {
-        let candidates: Vec<(i64, String)> = conn
-            .prepare_cached("SELECT id, path FROM media WHERE hash = ?1 AND size = ?2")?
-            .query_map(params![h, f.size as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let candidates: Vec<(i64, String, Option<String>)> = conn
+            .prepare_cached("SELECT id, path, full_hash FROM media WHERE hash = ?1 AND size = ?2")?
+            .query_map(params![h, f.size as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
-        if let Some((id, _)) = candidates.into_iter().find(|(_, p)| !Path::new(p).exists()) {
+        let mut new_full: Option<Option<String>> = None;
+        let moved_from = candidates.into_iter().find(|(_, p, stored)| {
+            if Path::new(p).exists() {
+                return false;
+            }
+            match stored {
+                None => true,
+                Some(stored) => {
+                    new_full.get_or_insert_with(|| metadata::full_hash(&f.path).ok()).as_deref() == Some(stored)
+                }
+            }
+        });
+        if let Some((id, ..)) = moved_from {
             conn.execute(
                 "UPDATE media SET root_id=?2, path=?3, dir=?4, filename=?5, mtime=?6, indexed_at=?7 WHERE id=?1",
                 params![id, root_id, path, dir, filename, f.mtime, now()],
@@ -414,7 +473,7 @@ fn write_record(
              date_source=excluded.date_source, width=excluded.width, height=excluded.height,
              orientation=excluded.orientation, duration=excluded.duration, lat=excluded.lat, lon=excluded.lon,
              camera_make=excluded.camera_make, camera_model=excluded.camera_model, meta_json=excluded.meta_json,
-             hash=excluded.hash, thumb_state=0, thumb_path=NULL, indexed_at=excluded.indexed_at",
+             hash=excluded.hash, full_hash=NULL, thumb_state=0, thumb_path=NULL, indexed_at=excluded.indexed_at",
         params![
             root_id,
             path,

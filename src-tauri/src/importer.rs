@@ -31,7 +31,7 @@ use chrono::{Datelike, NaiveDateTime, Timelike};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -223,7 +223,9 @@ pub fn run_copy_import(core: &Core, req: &ImportRequest, root: &Path) {
             return;
         }
     };
-    let mut session_hashes: HashSet<String> = HashSet::new();
+    // Quick hash -> sources copied this session, to skip duplicates within one import.
+    let mut session: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut full = FullHashes::default();
     let mut pending_index: Vec<PathBuf> = Vec::new();
     let mut last_flush = Instant::now();
 
@@ -245,16 +247,38 @@ pub fn run_copy_import(core: &Core, req: &ImportRequest, root: &Path) {
         for (src, size, hash, dt, kind, modified) in prepared {
             core.set_import_status(|s| s.current = src.to_string_lossy().into());
             let result = (|| -> Result<bool, String> {
+                // A quick-hash match is only a candidate; skip only when the full contents match.
                 if req.skip_duplicates {
                     if let Some(h) = &hash {
-                        let in_db: bool = conn
-                            .query_row(
-                                "SELECT 1 FROM media WHERE hash = ?1 AND size = ?2 LIMIT 1",
-                                rusqlite::params![h, size as i64],
-                                |_| Ok(()),
-                            )
-                            .is_ok();
-                        if in_db || !session_hashes.insert(h.clone()) {
+                        let candidates: Vec<(i64, String, Option<String>)> = conn
+                            .prepare_cached("SELECT id, path, full_hash FROM media WHERE hash = ?1 AND size = ?2")
+                            .and_then(|mut st| {
+                                st.query_map(rusqlite::params![h, size as i64], |r| {
+                                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                                })?
+                                .collect()
+                            })
+                            .map_err(|e| e.to_string())?;
+                        for (id, path, stored) in candidates {
+                            let theirs = match stored {
+                                Some(s) => Some(s),
+                                None => {
+                                    let computed = full.get(Path::new(&path));
+                                    if let Some(c) = &computed {
+                                        let _ = conn.execute(
+                                            "UPDATE media SET full_hash = ?2 WHERE id = ?1 AND full_hash IS NULL",
+                                            rusqlite::params![id, c],
+                                        );
+                                    }
+                                    computed
+                                }
+                            };
+                            if theirs.is_some() && theirs == full.get(src) {
+                                return Ok(false);
+                            }
+                        }
+                        let earlier = session.get(h).cloned().unwrap_or_default();
+                        if earlier.iter().any(|other| full.same(other, src)) {
                             return Ok(false);
                         }
                     }
@@ -267,7 +291,8 @@ pub fn run_copy_import(core: &Core, req: &ImportRequest, root: &Path) {
                 if wanted.exists() {
                     let same = std::fs::metadata(&wanted).map(|m| m.len() == size).unwrap_or(false)
                         && hash.is_some()
-                        && metadata::quick_hash(&wanted, size).ok() == hash;
+                        && metadata::quick_hash(&wanted, size).ok() == hash
+                        && full.same(&wanted, src);
                     if same {
                         return Ok(false);
                     }
@@ -285,6 +310,9 @@ pub fn run_copy_import(core: &Core, req: &ImportRequest, root: &Path) {
                     let _ = std::fs::remove_file(&tmp);
                     format!("{}: {e}", dest.display())
                 })?;
+                if let Some(h) = &hash {
+                    session.entry(h.clone()).or_default().push(src.clone());
+                }
                 pending_index.push(dest);
                 Ok(true)
             })();
@@ -316,6 +344,21 @@ pub fn run_copy_import(core: &Core, req: &ImportRequest, root: &Path) {
         s.current.clear();
     });
     (core.emit)("import-finished", json!({}));
+}
+
+/// Memoised full-content hashes for files touched during one import.
+#[derive(Default)]
+struct FullHashes(HashMap<PathBuf, Option<String>>);
+
+impl FullHashes {
+    fn get(&mut self, path: &Path) -> Option<String> {
+        self.0.entry(path.to_path_buf()).or_insert_with(|| metadata::full_hash(path).ok()).clone()
+    }
+
+    fn same(&mut self, a: &Path, b: &Path) -> bool {
+        let a = self.get(a);
+        a.is_some() && a == self.get(b)
+    }
 }
 
 #[cfg(test)]

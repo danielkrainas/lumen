@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 
 pub type DbResult<T> = rusqlite::Result<T>;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS roots (
@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS media (
     camera_make  TEXT,
     camera_model TEXT,
     meta_json    TEXT,
-    hash         TEXT,
+    hash         TEXT,                      -- quick fingerprint (size + first/last 64 KiB)
+    full_hash    TEXT,                      -- full BLAKE3, computed only when quick hashes collide
     thumb_path   TEXT,
     thumb_state  INTEGER NOT NULL DEFAULT 0, -- 0 = pending, 1 = ready, 2 = failed
     favorite     INTEGER NOT NULL DEFAULT 0,
@@ -47,6 +48,7 @@ CREATE TABLE IF NOT EXISTS media (
 CREATE INDEX IF NOT EXISTS media_taken ON media(taken_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS media_dir   ON media(dir);
 CREATE INDEX IF NOT EXISTS media_hash  ON media(hash);
+CREATE INDEX IF NOT EXISTS media_full_hash ON media(full_hash) WHERE full_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS media_root  ON media(root_id);
 CREATE INDEX IF NOT EXISTS media_thumb ON media(thumb_state, taken_at DESC);
 CREATE INDEX IF NOT EXISTS media_geo   ON media(lat, lon) WHERE lat IS NOT NULL;
@@ -129,6 +131,16 @@ fn open_conn(path: &Path) -> DbResult<Connection> {
 fn migrate(conn: &Connection) -> DbResult<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < SCHEMA_VERSION {
+        // Must exist before SCHEMA creates its index (CREATE TABLE IF NOT EXISTS won't add it).
+        let has_table: bool =
+            conn.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'media'", [], |r| r.get::<_, i64>(0))? > 0;
+        let has_full_hash: bool =
+            conn.query_row("SELECT count(*) FROM pragma_table_info('media') WHERE name = 'full_hash'", [], |r| {
+                r.get::<_, i64>(0)
+            })? > 0;
+        if has_table && !has_full_hash {
+            conn.execute_batch("ALTER TABLE media ADD COLUMN full_hash TEXT")?;
+        }
         conn.execute_batch(SCHEMA)?;
         if version < 2 {
             // v1 stored raw sensor dimensions for quarter-turn EXIF orientations;
@@ -241,7 +253,9 @@ impl Filter {
         }
         if self.duplicates {
             clauses.push(
-                "m.hash IN (SELECT hash FROM media WHERE hash IS NOT NULL GROUP BY hash HAVING count(*) > 1)".into(),
+                "m.full_hash IN (SELECT full_hash FROM media WHERE full_hash IS NOT NULL
+                                 GROUP BY full_hash HAVING count(*) > 1)"
+                    .into(),
             );
         }
 

@@ -241,10 +241,14 @@ changes, its thumbnails are deleted and regenerated.
 so a photo taken at 14:05 always groups under the day it was taken, whatever
 time zone you browse from.
 
-The content hash is BLAKE3 over the file size plus its first and last 64 KiB.
-It's fast enough to compute during a scan, even for multi-GB videos, and in
-practice unique for camera output. It's used for duplicate detection,
-skip-on-import and move detection.
+Every file gets a quick hash: BLAKE3 over the file size plus its first and
+last 64 KiB. It's fast enough to compute during a scan, even for multi-GB
+videos. Two files with the same quick hash are only *candidates*. After each
+scan, Lumen computes a full BLAKE3 of the whole file (`full_hash`) for those
+candidates only. Files count as duplicates, in the Duplicates view and when
+import skips them, only when their full hashes match. Move detection (which
+keeps tags and albums when a file is moved or renamed) also compares full
+hashes when one has been stored.
 
 ## Formats and limitations
 

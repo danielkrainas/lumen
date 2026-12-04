@@ -426,6 +426,14 @@ pub fn date_from_filename(name: &str) -> Option<NaiveDateTime> {
     None
 }
 
+/// Full BLAKE3 of the file contents (64 hex chars). Only computed when two
+/// files share a [`quick_hash`], to confirm they really are identical.
+pub fn full_hash(path: &Path) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(BufReader::with_capacity(1 << 20, File::open(path)?))?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 /// Fast content fingerprint for duplicate detection: BLAKE3 over the file
 /// size plus the first and last 64 KiB. Collisions between different files
 /// are astronomically unlikely for camera output, and it avoids reading

@@ -632,19 +632,21 @@ pub async fn list_duplicates(core: Ctx<'_>, offset: i64, limit: i64) -> Res<Dupl
     let conn = core.db.lock();
     let (total_groups, wasted_bytes): (i64, i64) = conn.query_row(
         "SELECT count(*), coalesce(sum(size * (n - 1)), 0) FROM
-           (SELECT hash, max(size) AS size, count(*) AS n FROM media WHERE hash IS NOT NULL GROUP BY hash HAVING n > 1)",
+           (SELECT max(size) AS size, count(*) AS n FROM media WHERE full_hash IS NOT NULL
+            GROUP BY full_hash HAVING n > 1)",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let heads: Vec<(String, i64)> = conn
         .prepare(
-            "SELECT hash, max(size) FROM media WHERE hash IS NOT NULL GROUP BY hash HAVING count(*) > 1
-             ORDER BY max(size) DESC LIMIT ? OFFSET ?",
+            "SELECT full_hash, max(size) FROM media WHERE full_hash IS NOT NULL GROUP BY full_hash
+             HAVING count(*) > 1 ORDER BY max(size) DESC LIMIT ? OFFSET ?",
         )?
         .query_map(params![limit, offset], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut st = conn
-        .prepare("SELECT id, path, mtime, taken_at, width, height FROM media WHERE hash = ? ORDER BY taken_at, path")?;
+    let mut st = conn.prepare(
+        "SELECT id, path, mtime, taken_at, width, height FROM media WHERE full_hash = ? ORDER BY taken_at, path",
+    )?;
     let mut groups = Vec::new();
     for (hash, size) in heads {
         let items = st
