@@ -153,6 +153,10 @@ export function originalUrl(id: number, version: number): string {
 // token-protected loopback server (set from the overview at startup).
 let mediaBase = "";
 export function setMediaBase(url: string) { mediaBase = url; }
+/** Live ffmpeg conversion to H.264/AAC MP4, starting `start` seconds in. Null when unavailable. */
+export function streamUrl(id: number, start: number, version: number): string | null {
+  return mediaBase ? `${mediaBase}/stream/${id}?start=${start.toFixed(3)}&v=${version}` : null;
+}
 export function videoUrl(id: number, version: number): string {
   return mediaBase ? `${mediaBase}/orig/${id}?v=${version}` : originalUrl(id, version);
 }

@@ -51,7 +51,8 @@ sudo apt install ffmpeg          # Fedora: sudo dnf install ffmpeg   Arch: sudo 
 
 Lumen calls `ffmpeg` and `ffprobe` from your `PATH` for:
 
-- video poster thumbnails
+- video poster thumbnails (taken around the 1 s mark, skipping black frames)
+- playing videos the webview can't decode, by converting them while they play
 - video capture date, duration, dimensions and GPS (`ffprobe`)
 - thumbnails for still formats the built-in decoder can't read, such as
   **HEIC/HEIF** and AVIF
@@ -69,8 +70,25 @@ In-app video playback uses WebKitGTK, which uses GStreamer. For H.264/AAC
 sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
 ```
 
-If a video can't be played inside Lumen, the viewer offers to open it in your
-system player instead.
+Videos the webview can't play are converted on the fly. The viewer first
+plays the original directly. If that fails, Lumen asks the loopback media
+server for `/stream/{id}?start=…`. The server runs ffmpeg to turn the file into
+fragmented MP4 (H.264, at most 1920 px, plus AAC stereo) and streams it as it's
+produced. Formats that fail in different ways are all caught:
+
+- an error event (e.g. WMV without the codec),
+- audio playing with no picture (e.g. Xvid AVI, ProRes),
+- playback that stalls (e.g. MPEG-2).
+
+For the rest of the session, that file type is converted straight away.
+
+Converted playback has its own controls. Seeking restarts the conversion at the
+new position, because a live stream has no byte ranges. Space/K play or pause,
+and J/L skip 10 s. The header button (↻) forces conversion when a video plays
+but looks wrong. Closing the viewer stops ffmpeg. Conversion needs ffmpeg built
+with libx264 (standard in distro packages). HDR video is converted without tone
+mapping, so it looks washed out. Without ffmpeg, the viewer offers to open the
+video in your system player instead.
 
 ## Build and run
 
@@ -186,7 +204,7 @@ them in **Settings → Import**.
 │  importer.rs   template rendering, copy-with-dedupe, progress                             │
 │  watcher.rs    notify/inotify watcher, debounced into indexer jobs                        │
 │  protocol.rs   lumen://localhost/thumb/{s|l}/{id}, lumen://localhost/orig/{id}           │
-│  media_server.rs  token-protected loopback server for <video> (Range support)            │
+│  media_server.rs  loopback server for <video>: originals (Range) + ffmpeg conversion      │
 │  db.rs         schema + the Filter → SQL builder shared by every view                     │
 └───────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -207,7 +225,10 @@ them in **Settings → Import**.
   generated on demand by a LIFO queue, so whatever is on screen right now wins.
 - **Video.** WebKitGTK's media pipeline can't read custom URI schemes, so
   `<video>` streams from a loopback HTTP server bound to `127.0.0.1` with a
-  random per-session token in every URL. It serves indexed media by id only.
+  random per-session token in every URL. It serves indexed media by id only:
+  `/orig/{id}` is the file itself (with Range support) and `/stream/{id}` is a
+  live ffmpeg conversion for formats the webview can't decode (at most 3 at
+  once).
 
 ### Where data lives
 
@@ -257,8 +278,8 @@ hashes when one has been stored.
   ffmpeg. Without ffmpeg they show a placeholder. The viewer shows HEIC/TIFF
   through the 1920 px preview, because the webview can't render the originals.
 - **Videos:** MP4, MOV, M4V, MKV, WebM, AVI, 3GP, MTS/M2TS, WMV and MPEG are
-  indexed. Inline playback depends on your GStreamer codecs. Otherwise use
-  "Open in system player".
+  indexed. They play inline directly when your GStreamer codecs support them,
+  and otherwise through ffmpeg conversion (see "Video playback codecs").
 - **RAW** (CR2, NEF, ARW, DNG…) is not indexed in v1.
 - **Orientation:** the EXIF orientation tag (all 8 values, including mirrored)
   is applied to thumbnails, and the viewer shows originals upright. Width and

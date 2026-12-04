@@ -5,17 +5,28 @@
 //! server only listens on 127.0.0.1, every URL carries a random per-session
 //! token, and it serves nothing but indexed media by id:
 //!
-//! `http://127.0.0.1:{port}/{token}/orig/{id}`
-//!
-//! Range requests are supported so seeking works and large files are never
+//! `http://127.0.0.1:{port}/{token}/orig/{id}` serves the file itself.
+//! Range requests are supported, so seeking works and large files are never
 //! read into memory.
+//!
+//! `http://127.0.0.1:{port}/{token}/stream/{id}?start={seconds}` serves a live
+//! ffmpeg conversion to fragmented MP4 (H.264 + AAC), for videos the webview
+//! can't decode itself. A live stream has no byte ranges, so the client seeks
+//! by asking for a new stream at a new `start`.
 
 use crate::db::Db;
-use crate::metadata::mime_for;
+use crate::metadata::{mime_for, tools};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Concurrent conversions allowed; the viewer only ever needs one or two.
+const MAX_STREAMS: usize = 3;
+static ACTIVE_STREAMS: AtomicUsize = AtomicUsize::new(0);
 
 pub struct MediaServer {
     pub base_url: String,
@@ -92,16 +103,26 @@ fn handle(mut stream: TcpStream, db: &Db, token: &str) -> std::io::Result<()> {
             respond_status(&mut stream, 405, "Method Not Allowed")?;
             return Ok(());
         }
-        let path = target.split('?').next().unwrap_or("");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        let id = match segs.as_slice() {
-            [t, "orig", id] if *t == token => id.parse::<i64>().ok(),
-            _ => None,
+        let (route, id) = match segs.as_slice() {
+            [t, route @ ("orig" | "stream"), id] if *t == token => (*route, id.parse::<i64>().ok()),
+            _ => ("", None),
         };
         let Some(id) = id else {
             respond_status(&mut stream, 404, "Not Found")?;
             return Ok(());
         };
+        if route == "stream" {
+            let start = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("start="))
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            // A conversion always ends the connection: its length is unknown.
+            return serve_stream(stream, db, id, start, head_only);
+        }
         let row: Option<(String, String)> =
             db.lock().query_row("SELECT path, ext FROM media WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).ok();
         let Some((file_path, ext)) = row else {
@@ -146,6 +167,117 @@ fn handle(mut stream: TcpStream, db: &Db, token: &str) -> std::io::Result<()> {
             return Ok(());
         }
     }
+}
+
+/// Kills the ffmpeg process when the stream ends for any reason, including the
+/// viewer closing the connection mid-way.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct StreamSlot;
+
+impl StreamSlot {
+    fn acquire() -> Option<StreamSlot> {
+        let prev = ACTIVE_STREAMS.fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_STREAMS {
+            ACTIVE_STREAMS.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(StreamSlot)
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        ACTIVE_STREAMS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Output half of the conversion command (everything after the input).
+#[rustfmt::skip]
+const STREAM_OUTPUT_ARGS: &[&str] = &[
+    "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+    // Video: H.264 at most 1920 px on the long side, 8-bit 4:2:0 (plays everywhere).
+    // Rotation metadata is applied by ffmpeg's autorotate, so pixels come out upright.
+    "-vf", "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+    // Keyframe every ~2 s so fragments (and playback) start quickly.
+    "-g", "48", "-keyint_min", "24",
+    "-c:a", "aac", "-ac", "2", "-b:a", "160k",
+    "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+    "pipe:1",
+];
+
+/// ffmpeg arguments that turn any input into fragmented MP4 that WebKitGTK (or
+/// any browser) can play progressively, starting `start` seconds in.
+pub fn stream_args(src: &std::path::Path, start: f64) -> Vec<OsString> {
+    let mut a: Vec<OsString> = vec!["-v".into(), "error".into(), "-nostdin".into()];
+    if start > 0.0 {
+        // Input seeking: fast, and output timestamps restart at 0.
+        a.extend(["-ss".into(), format!("{start:.3}").into()]);
+    }
+    a.extend(["-i".into(), src.into()]);
+    a.extend(STREAM_OUTPUT_ARGS.iter().map(Into::into));
+    a
+}
+
+fn serve_stream(mut stream: TcpStream, db: &Db, id: i64, start: f64, head_only: bool) -> std::io::Result<()> {
+    let Some(ffmpeg) = tools().ffmpeg.clone() else {
+        return respond_status(&mut stream, 503, "ffmpeg Not Installed");
+    };
+    let src: Option<String> =
+        db.lock().query_row("SELECT path FROM media WHERE id = ? AND media_type = 1", [id], |r| r.get(0)).ok();
+    let Some(src) = src.filter(|p| std::path::Path::new(p).is_file()) else {
+        return respond_status(&mut stream, 404, "Not Found");
+    };
+    const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: none\r\n\
+                        Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    if head_only {
+        return stream.write_all(HEAD.as_bytes());
+    }
+    let Some(_slot) = StreamSlot::acquire() else {
+        return respond_status(&mut stream, 503, "Too Many Streams");
+    };
+    let child = Command::new(ffmpeg)
+        .args(stream_args(std::path::Path::new(&src), start))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => KillOnDrop(c),
+        Err(e) => {
+            log::warn!("stream {id}: cannot start ffmpeg: {e}");
+            return respond_status(&mut stream, 500, "Internal Server Error");
+        }
+    };
+    let mut out = child.0.stdout.take().expect("piped stdout");
+    let mut buf = vec![0u8; 256 * 1024];
+    // Wait for the first bytes before answering, so a file ffmpeg can't read
+    // becomes an HTTP error (and a <video> error event) rather than an empty stream.
+    let n = out.read(&mut buf)?;
+    if n == 0 {
+        log::warn!("stream {id}: ffmpeg produced no output for {src}");
+        return respond_status(&mut stream, 415, "Unsupported Media Type");
+    }
+    stream.set_nodelay(true)?;
+    stream.write_all(HEAD.as_bytes())?;
+    stream.write_all(&buf[..n])?;
+    loop {
+        let n = out.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        // Errors here mean the viewer went away; dropping `child` stops ffmpeg.
+        stream.write_all(&buf[..n])?;
+    }
+    stream.flush()
 }
 
 fn respond_status(stream: &mut TcpStream, code: u16, text: &str) -> std::io::Result<()> {

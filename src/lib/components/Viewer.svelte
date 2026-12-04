@@ -1,10 +1,11 @@
 <script lang="ts">
   import {
-    api, thumbUrl, originalUrl, videoUrl, formatTaken, formatBytes, formatDuration, nf,
+    api, thumbUrl, originalUrl, formatTaken, formatBytes, formatDuration, nf,
     type Detail, type Item,
   } from "../api";
   import { app, errorToast, refreshTags, refreshOverview } from "../store.svelte";
   import Icon from "./Icon.svelte";
+  import VideoPlayer from "./VideoPlayer.svelte";
 
   const v = $derived(app.viewer!);
   let index = $state(app.viewer!.index);
@@ -13,7 +14,8 @@
   let detail = $state<Detail | null>(null);
   let showInfo = $state(localStorage.getItem("lumen.info") === "1");
   let hiRes = $state(false);
-  let videoError = $state(false);
+  let player: VideoPlayer | undefined = $state();
+  let playMode = $state<"direct" | "stream" | "failed">("direct");
   let tagInput = $state("");
   let changed = false;
 
@@ -35,7 +37,6 @@
       item = it;
       resetZoom();
       hiRes = false;
-      videoError = false;
       detail = await api.media(it.id);
       if (cancelled) return;
       // Swap in the full-resolution original for formats the webview can draw.
@@ -157,7 +158,10 @@
     switch (e.key) {
       case "ArrowRight": go(1); break;
       case "ArrowLeft": go(-1); break;
-      case "Escape": if (scale > 1) resetZoom(); else close(); break;
+      case "Escape":
+        if (document.fullscreenElement) return; // the browser leaves full screen
+        if (scale > 1) resetZoom(); else close();
+        break;
       case "i": showInfo = !showInfo; break;
       case "f": toggleFavorite(); break;
       case "+": case "=": keyZoom(1.5); break;
@@ -191,6 +195,11 @@
         <span class="zoom">{Math.round(scale * 100)}%</span>
         <button class="icon" onclick={() => keyZoom(1.5)} title="Zoom in (+)"><Icon name="zoomin" /></button>
       {/if}
+      {#if item?.media_type === 1 && playMode === "direct" && app.overview?.tools.ffmpeg}
+        <button class="icon" onclick={() => player?.convert()} title="Video looks wrong? Play a converted copy">
+          <Icon name="refresh" />
+        </button>
+      {/if}
       <button class="icon" class:fav={detail?.favorite} onclick={toggleFavorite} title="Favorite (F)">
         <Icon name="heart" fill={detail?.favorite} />
       </button>
@@ -214,26 +223,15 @@
       {#if item}
         {#if item.media_type === 1}
           {#key item.id}
-            {#if !videoError}
-              <!-- svelte-ignore a11y_media_has_caption -->
-              <video
-                src={videoUrl(item.id, item.mtime)}
-                poster={thumbUrl(item.id, "l", item.mtime)}
-                controls
-                autoplay
-                onerror={() => (videoError = true)}
-              ></video>
-            {:else}
-              <div class="video-fallback">
-                <img src={thumbUrl(item.id, "l", item.mtime)} alt="" />
-                <div class="msg">
-                  <p>This video format can't be played inside Lumen.</p>
-                  <button class="btn primary" onclick={() => item && api.openExternal(item.id).catch(errorToast)}>
-                    <Icon name="external" size={16} /> Open in system player
-                  </button>
-                </div>
-              </div>
-            {/if}
+            <VideoPlayer
+              bind:this={player}
+              bind:mode={playMode}
+              id={item.id}
+              mtime={item.mtime}
+              filename={item.filename}
+              duration={item.duration}
+              expectVideo={(detail?.id === item.id ? detail.width : item.width) !== 0}
+            />
           {/key}
         {:else}
           <div class="layer" style:transform="translate({tx}px, {ty}px) scale({scale})">
@@ -369,11 +367,7 @@
   .stage.grab { cursor: grab; }
   .layer { position: absolute; inset: 0; transform-origin: 0 0; display: flex; align-items: center; justify-content: center; }
   /* Originals are shown as-is; the browser applies their EXIF orientation (thumbnails are pre-rotated). */
-  .layer img, video { max-width: 100%; max-height: 100%; object-fit: contain; user-select: none; image-orientation: from-image; }
-  video { position: absolute; inset: 60px 0 0 0; margin: auto; width: 100%; height: calc(100% - 60px); background: #000; }
-  .video-fallback { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
-  .video-fallback img { max-width: 100%; max-height: 100%; opacity: 0.35; }
-  .video-fallback .msg { position: absolute; text-align: center; }
+  .layer img { max-width: 100%; max-height: 100%; object-fit: contain; user-select: none; image-orientation: from-image; }
 
   .nav {
     position: absolute; top: 50%; transform: translateY(-50%);
